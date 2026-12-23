@@ -171,13 +171,80 @@ def _moment(L, n, w, Ms):
     return Ms * np.sum(w * (pA * mA + (1 - pA) * mB))
 
 
+def _loop_many_sizes(p: Particle, scales: np.ndarray, Hmax_mT: float, f: float, T: float,
+                     n_steps: int, n_cycles: int, n_angles: int, orientation: str, tol: float,
+                     H_bias_mT: float = 0.0):
+    """Same scheme as simulate_loop (alpha = 0) for many particle VOLUMES at once.
+    With K fixed, H_K is the same for every size, so the energy landscape (well positions,
+    which wells exist) is shared and each barrier just scales with volume: dE_i = dE_ref * V_i/V_ref.
+    All sizes then run as one array -> 200 sizes cost about as much as one.
+    scales: V_i / V_ref, equal weights (volume-weighted quantiles). Returns H, M (per unit volume)."""
+    Hmax = Hmax_mT * 1e-3 / MU0
+    psi, w = _orientations(orientation, n_angles)
+    dt = 1.0 / (n_steps * f)
+    t = np.arange(n_steps) * dt
+    Ht = Hmax * np.sin(2 * np.pi * f * t)
+    Hb = H_bias_mT * 1e-3 / MU0
+    Hm = Hmax * np.sin(2 * np.pi * f * (t + dt / 2)) + Hb
+    kT = KB * T
+    nu0 = 1.0 / (2.0 * p.tau0)
+    sc = np.asarray(scales, float)[:, None]                       # [nd, 1]
+
+    def rates(L):
+        both = L["existsA"] & L["existsB"]
+        kAB = nu0 * np.exp(-sc * L["dEA"][None, :] / kT)
+        kBA = nu0 * np.exp(-sc * L["dEB"][None, :] / kT)
+        k_ = kAB + kBA
+        neq = np.where(both, (kBA - kAB) / np.where(k_ > 0, k_, 1), np.where(L["existsA"], 1.0, -1.0))
+        return np.broadcast_to(both, k_.shape), k_, neq
+
+    Ls = [_landscape(p, H + Hb, psi) for H in Ht]
+    Rn = [rates(L) for L in Ls]
+    Lm = [_landscape(p, H, psi) for H in Hm]
+    n = np.zeros((len(sc), len(psi)))
+    M = np.zeros(n_steps)
+    mAB = [(np.where(L["existsA"], L["mA"], 0.0), np.where(L["existsB"], L["mB"], 0.0)) for L in Ls]
+    for cyc in range(1, n_cycles + 1):
+        n0 = n.copy()
+        for j in range(n_steps):
+            mA, mB = mAB[j]
+            pA = 0.5 * (1 + n)
+            M[j] = p.Ms * np.mean(np.sum(w * (pA * mA + (1 - pA) * mB), axis=1))
+            bm, km, nem = rates(Lm[j])
+            j1 = (j + 1) % n_steps
+            two = bm & Rn[j][0] & Rn[j1][0]
+            x = km * dt
+            E = np.exp(-x)
+            phi1 = np.where(x > 1e-8, -np.expm1(-x) / np.where(x > 1e-8, x, 1), 1 - x / 2)
+            a, b = Rn[j][2], Rn[j1][2]
+            lin = b + (n - a) * E - (b - a) * phi1
+            const = nem + (n - nem) * E
+            n = np.where(two, lin, np.where(bm, const, nem))
+        if cyc >= 2 and np.max(np.abs(n - n0)) < tol:
+            break
+    return Ht, M, cyc
+
+
 def simulate_loop(p: Particle, Hmax_mT: float, f: float, T: float = 300.0,
                   n_steps: int = 1000, n_cycles: int = 100, n_angles: int = 24,
                   K_spread: float = 0.0, n_K: int = 21, orientation: str = "random",
-                  alpha: float = 0.0, tol: float = 1e-4) -> LoopResult:
+                  alpha: float = 0.0, tol: float = 1e-4, d_spread: float = 0.0,
+                  Hint_spread_mT: float = 0.0, n_int: int = 9, H_bias_mT: float = 0.0,
+                  n_d: int = 201) -> LoopResult:
     """Steady-state dynamic M(H) loop for mu0*H(t) = Hmax_mT * sin(2 pi f t).
 
     orientation : "random" (3D random easy axes, powder) or "aligned" (psi = 0).
+    Hint_spread_mT : interactions as a static RANDOM local field (Preisach picture): each particle
+                  feels H(t) + h_i, with h_i Gaussian, standard deviation Hint_spread_mT, mean 0.
+                  Averaged over n_int quantiles. Gives the gradual, Rayleigh-like opening of minor
+                  loops seen in dense powders. (alpha is the mean part, this is the random part.)
+    H_bias_mT   : constant extra field on every particle (used internally for Hint_spread_mT).
+    n_d         : number of sizes used for d_spread (default 201). Minor-loop losses come from a
+                  narrow band of sizes (tau is exponential in d^3), so fewer sizes make the loss
+                  jump around by up to 10x. With alpha = 0 all sizes run together, so this is cheap.
+    d_spread    : width s of a log-normal NUMBER distribution of diameters (median = p.d_nm,
+                  i.e. what TEM gives; typical 0.15-0.35). The main physical reason why real
+                  powders switch gradually instead of all at one field.
     K_spread    : width s of a log-normal distribution of K_eff (median = p.K_eff);
                   0 = identical particles. Averaged over n_K equal-weight quantiles (minor loops need n_K >= ~15:
                   their loss comes from the soft tail of the distribution).
@@ -188,25 +255,76 @@ def simulate_loop(p: Particle, Hmax_mT: float, f: float, T: float = 300.0,
     relaxation rate taken at the step midpoint and n_eq varying linearly across the
     step. This keeps the correct phase lag even when tau_eff << time step (fast,
     nearly reversible particles), and is stable when tau_eff spans 20+ decades."""
-    if K_spread > 0:
+    if Hint_spread_mT > 0:
         from scipy.stats import norm
-        z = norm.ppf((np.arange(n_K) + 0.5) / n_K)
-        parts = [simulate_loop(Particle(p.Ms_mass, p.density, p.K_eff * np.exp(K_spread * zi), p.d_nm, p.tau0),
-                               Hmax_mT, f, T, n_steps, n_cycles, n_angles, orientation=orientation,
-                               alpha=alpha, tol=tol) for zi in z]
+        z = norm.ppf((np.arange(n_int) + 0.5) / n_int)
+        parts = [simulate_loop(p, Hmax_mT, f, T, n_steps, n_cycles, n_angles, K_spread, n_K, orientation,
+                               alpha, tol, d_spread, 0.0, n_int, H_bias_mT + Hint_spread_mT * zi) for zi in z]
         M = np.mean([r.M for r in parts], axis=0)
         H = parts[0].H
         area = MU0 * abs(np.trapezoid(np.append(M, M[0]), np.append(H, H[0])))
-        r0 = parts[n_K // 2]
         w = list(dict.fromkeys(x for r in parts for x in r.warnings))
+        r0 = parts[n_int // 2]
         return LoopResult(H, M, area, area * f / p.density / 1000.0, r0.sigma, r0.xi, r0.h, w,
+                          max(r.cycles for r in parts))
+    if K_spread > 0 or d_spread > 0:
+        # Mixture of particle types. Each type's M is per unit volume of magnetic material,
+        # so types are weighted by their VOLUME (= mass) fraction.
+        from scipy.stats import norm
+        nk = n_K if K_spread > 0 else 1
+        nd = n_d if d_spread > 0 else 1
+        if d_spread > 0 and alpha == 0.0:
+            # fast path: all sizes at once for each K value
+            zk = norm.ppf((np.arange(nk) + 0.5) / nk) if nk > 1 else np.zeros(1)
+            zd = norm.ppf((np.arange(nd) + 0.5) / nd)
+            d_vol_median = p.d_nm * np.exp(3 * d_spread ** 2)
+            scales = np.exp(3 * d_spread * zd)                 # V_i / V(d_vol_median)
+            Ms_, cyc_ = [], 0
+            for a_ in zk:
+                pi = Particle(p.Ms_mass, p.density, p.K_eff * np.exp(K_spread * a_), d_vol_median, p.tau0)
+                H, Mi, c_ = _loop_many_sizes(pi, scales, Hmax_mT, f, T, n_steps, n_cycles, n_angles,
+                                             orientation, tol, H_bias_mT)
+                Ms_.append(Mi); cyc_ = max(cyc_, c_)
+            M = np.mean(Ms_, axis=0)
+            area = MU0 * abs(np.trapezoid(np.append(M, M[0]), np.append(H, H[0])))
+            kT = KB * T
+            xi = MU0 * p.Ms * p.V * H.max() / kT
+            w = []
+            if p.sigma(T) * np.exp(-6 * d_spread) < 3:
+                w.append("Some of the smallest sizes in the distribution have KV/kT < 3 (two-level model is approximate for them).")
+            return LoopResult(H, M, area, area * f / p.density / 1000.0, p.sigma(T), xi, H.max() / p.HK, w, cyc_)
+        if K_spread > 0 and d_spread > 0:
+            nd = max(5, int(round(np.sqrt(n_K) * 2)))   # slow path (alpha != 0): coarse, approximate
+            nk = nd
+        zk = norm.ppf((np.arange(nk) + 0.5) / nk) if nk > 1 else np.zeros(1)
+        zd = norm.ppf((np.arange(nd) + 0.5) / nd) if nd > 1 else np.zeros(1)
+        # d_spread: log-normal NUMBER distribution of diameters (median p.d_nm, as from TEM).
+        # Its volume-weighted distribution is log-normal with median d*exp(3 s^2): sample that
+        # with equal weights.
+        d_vol_median = p.d_nm * np.exp(3 * d_spread ** 2)
+        parts = []
+        for a_ in zk:
+            for b_ in zd:
+                pi = Particle(p.Ms_mass, p.density, p.K_eff * np.exp(K_spread * a_),
+                              d_vol_median * np.exp(d_spread * b_) if d_spread > 0 else p.d_nm, p.tau0)
+                parts.append(simulate_loop(pi, Hmax_mT, f, T, n_steps, n_cycles, n_angles,
+                                           orientation=orientation, alpha=alpha, tol=tol,
+                                           H_bias_mT=H_bias_mT))
+        M = np.mean([r.M for r in parts], axis=0)
+        H = parts[0].H
+        area = MU0 * abs(np.trapezoid(np.append(M, M[0]), np.append(H, H[0])))
+        kT = KB * T
+        xi = MU0 * p.Ms * p.V * H.max() / kT
+        w = list(dict.fromkeys(x for r in parts for x in r.warnings))
+        return LoopResult(H, M, area, area * f / p.density / 1000.0, p.sigma(T), xi, H.max() / p.HK, w,
                           max(r.cycles for r in parts))
     Hmax = Hmax_mT * 1e-3 / MU0
     psi, w = _orientations(orientation, n_angles)
     dt = 1.0 / (n_steps * f)
     t = np.arange(n_steps) * dt
-    Ht = Hmax * np.sin(2 * np.pi * f * t)
-    Hm = Hmax * np.sin(2 * np.pi * f * (t + dt / 2))
+    Ht = Hmax * np.sin(2 * np.pi * f * t)                       # applied field (what is reported)
+    Hb = H_bias_mT * 1e-3 / MU0                                 # local static bias (interactions)
+    Hm = Hmax * np.sin(2 * np.pi * f * (t + dt / 2)) + Hb
     kT = KB * T
     nu0 = 1.0 / (2.0 * p.tau0)          # Carrey 2011 Eq. (20)
     n = np.zeros(len(psi))              # start demagnetised (Carrey: p1 = p2 = 0.5)
@@ -214,7 +332,7 @@ def simulate_loop(p: Particle, Hmax_mT: float, f: float, T: float = 300.0,
 
     if alpha == 0.0:
         # field is periodic -> precompute the landscape once
-        Ls = [_landscape(p, H, psi) for H in Ht]
+        Ls = [_landscape(p, H + Hb, psi) for H in Ht]
         R = [_rates(L, nu0, kT) for L in Ls]
         steps = []
         for j, H in enumerate(Hm):
@@ -242,9 +360,9 @@ def simulate_loop(p: Particle, Hmax_mT: float, f: float, T: float = 300.0,
             bm, km, nem = _rates(_landscape(p, Hm[j] + alpha * Mx, psi), nu0, kT)
             n1 = np.where(bm, nem + (n - nem) * np.exp(-km * dt), nem)
             j1 = (j + 1) % n_steps
-            return n1, _moment(_landscape(p, Ht[j1] + alpha * Mx, psi), n1, w, p.Ms)
+            return n1, _moment(_landscape(p, Ht[j1] + Hb + alpha * Mx, psi), n1, w, p.Ms)
 
-        Mcur = _moment(_landscape(p, Ht[0], psi), n, w, p.Ms)
+        Mcur = _moment(_landscape(p, Ht[0] + Hb, psi), n, w, p.Ms)
         for cyc in range(1, n_cycles + 1):
             n0 = n.copy()
             for j in range(n_steps):

@@ -32,6 +32,9 @@ how high the hill is (τ_eff)*. Hill height comes from K (anisotropy), the parti
 | **τ₀** | How often the needle "tries" to hop | Leave at 5e-11 s (Carrey). Guideline says 1e-9; results change only a little |
 | **Tc** | Temperature where magnetism disappears | Your heating curve (tab 4 fits it) |
 | **Spread of K** | Are all particles the same (0) or a mix (0.3 to 1)? | Tab 1 "Estimate spread", or try 0.3 to 0.5 |
+| **Spread of diameter** | Are all particles the same size (0) or a range (TEM usually 0.15 to 0.35; your 15 Dec magnetite fit needed 0.67)? | Your TEM size histogram |
+
+**Why the spreads matter:** with identical particles every needle flips at the same field (about the coercive field), so the loop jumps from a flat line to a full loop between roughly 15 and 25 mT. Real powders are a mix, so they start flipping a few at a time and the loop opens gradually. Keep the K spread above 0 (default 0.4) unless you have a reason not to.
 | **α** | Do neighbours push or pull? (0 = ignore) | Leave 0 unless fitting a measured loop. Slow |
 
 The preset values are **placeholders**. Replace them with your own sample's numbers.
@@ -150,11 +153,41 @@ Tc = 850 °C, β = 0.4, γ = 3, τ0 = 1e-9 s, 300 kHz.
   peaks (~100–250 °C with γ = 3), and falls to zero towards Tc. With γ = 1 the loss stays high up to
   ~700 °C, closer to what Almind et al. measured, so γ matters a lot and should be fitted, not assumed.
 
+## Line-then-sudden-loop (supervisor's comment, 23 Dec)
+
+With identical particles the model switches almost all at once: for 20 nm CoNi (K = 3×10⁴ J/m³) the
+loss is ~0 up to 15 mT and jumps to a full loop by 25 mT. The threshold is the coercive field:
+μ0H_K = 2K/Ms = 67 mT, 0.48 H_K = 32 mT without temperature, 24 mT with thermal activation at
+300 kHz (Carrey Eq. 24). Thermal switching is in the model (it lowers 32 → 24 mT and smooths the
+jump over ~10 mT), but with KV/kT = 30 it is too weak to make the change gradual. A real powder
+switches gradually because its particles have a spread of switching fields: K (shape, strain,
+surface) and size. `threshold_check.py` / `fig4_threshold.png` compare identical particles, a K
+spread of 0.5 and a size spread of 0.3 at 5, 10, 20, 30 and 90 mT. With the K spread the loss rises
+smoothly (0.045, 0.26, 1.2, 2.3, 5.7 J/kg). (The size-spread row of that figure was computed with too
+few sizes and is not reliable; see `d_spread` below.) Interactions (α) would broaden it further.
+
+## Test on real data: 15 Dec RF-resin-coated HTMD magnetite (`htmd_test/`)
+
+`htmd_test/fit_htmd.py` fits K, median diameter, size spread and the magnetic mass fraction to
+3 of the 18 reference-fill loops (300 kHz at 4, 12, 24 kA/m), with Ms = 80 A·m²/kg, ρ = 5170 kg/m³,
+τ0 = 5e-11 s fixed. Result: K = 1.58e4 J/m³, number-median d = 20.6 nm, size spread 0.67, magnetic
+fraction 0.35. It then predicts the other 15 loops (fig6_size_spread_fit_predict.png, fit_log3.txt):
+most areas within ~20 %, and the measured near-independence of frequency is reproduced. Weakest:
+233 kHz at 4 and 8 kA/m (model 0.59 and 2.59 mJ/kg vs measured 0.24 and 1.45). Identical particles
+(fig5_v1_identical_size.png) failed completely below 16 kA/m. Caveats: the spread is broader than
+typical TEM, and 0.35 is a low magnetic fraction; a TEM histogram would test both. The app has
+this as the preset "Magnetite, fitted to 15 Dec AC loops".
+
 ## Options and their limits
 
 * `K_spread`: log-normal spread of K. Small (minor) loops get their heat from the soft tail, so use
   `n_K` ≥ 15 (default 21); with the earlier default of 5–7 the 30 mT heat could be off by up to 20×.
-  Remaining sampling noise about ±5%.
+  Remaining sampling noise about ±5%. The app uses n_K = 31 (AC tab) and 21 (SAR, temperature tabs).
+* `d_spread`: log-normal size spread (number distribution; volume-weighted median d·exp(3s²)).
+  Averaged over `n_d` = 201 sizes. With 13–41 sizes the minor-loop loss jumped by up to 10×,
+  because τ is exponential in d³ and the heat comes from a narrow band of sizes. With K fixed, H_K
+  is the same for every size, so all sizes share one energy landscape and run as one array:
+  201 sizes cost about as much as one (not with α ≠ 0, which falls back to a coarse slow path).
 * `alpha`: mean-field interactions, H_eff = H + αM (solved implicitly; ~30× slower). Realistic |α| is
   of order 0.01–0.1; fit it to a measured loop or take it from a Henkel plot.
 * Below KV/kT ≈ 3 (near Tc, or small particles) the two-well picture is only qualitative.

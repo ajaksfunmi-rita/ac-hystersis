@@ -40,6 +40,9 @@ how high the hill is (τ_eff)*. Hill height comes from K (anisotropy), the parti
 | **τ₀** | How often the needle "tries" to hop | Leave at 5e-11 s (Carrey). Guideline says 1e-9; results change only a little |
 | **Tc** | Temperature where magnetism disappears | Your heating curve (tab 4 fits it) |
 | **Spread of K** | Are all particles the same (0) or a mix (0.3 to 1)? | Tab 1 "Estimate spread", or try 0.3 to 0.5 |
+| **Spread of diameter** | Are all particles the same size (0) or a range (0.15 to 0.35)? | Your TEM size histogram |
+
+**Why the spreads matter:** with identical particles every needle flips at the same field (about the coercive field), so the loop jumps from a flat line to a full loop between roughly 15 and 25 mT. Real powders are a mix, so they start flipping a few at a time and the loop opens gradually. Keep the K spread above 0 (default 0.4) unless you have a reason not to.
 | **α** | Do neighbours push or pull? (0 = ignore) | Leave 0 unless fitting a measured loop. Slow |
 
 The preset values are **placeholders**. Replace them with your own sample's numbers.
@@ -109,11 +112,16 @@ PRESETS = {
     "Cobalt":            (160.0, 8900.0, 1.0e5, 1388.0),
     "Nickel":            (55.0, 8900.0, 5.0e3, 627.0),
     "Iron":              (210.0, 7870.0, 4.8e4, 1043.0),
+    # NOT a placeholder: fitted to AJ's 15 Dec AC loops (RF-resin-coated HTMD magnetite,
+    # htmd_test/fit_htmd.py). Also sets diameter 20.6 nm (number median), K spread 0, size spread 0.67.
+    # The fit found only 35 % of the measured mass is magnetic: model M is per kg of magnetite.
+    "Magnetite, fitted to 15 Dec AC loops": (80.0, 5170.0, 1.58e4, 858.0,
+                                              dict(d=20.6, s=0.0, ds=0.67, tau0=5e-11)),
 }
 
 if "params" not in st.session_state:
-    Ms, rho, K, Tc = PRESETS["CoNi (50:50)"]
-    st.session_state.params = dict(Ms=Ms, rho=rho, K=K, Tc=Tc, d=25.0, tau0=5e-11, s=0.0)
+    Ms, rho, K, Tc = PRESETS["CoNi (50:50)"][:4]
+    st.session_state.params = dict(Ms=Ms, rho=rho, K=K, Tc=Tc, d=25.0, tau0=5e-11, s=0.4, ds=0.0)
 P = st.session_state.params
 
 
@@ -131,10 +139,11 @@ H_TO_MT = {"mT": 1.0, "T": 1e3, "Oe": 0.1, "kA/m": 4e-7 * np.pi * 1e6, "A/m": 4e
 # Cached calculations: the same inputs are never computed twice
 # --------------------------------------------------------------------------
 @st.cache_data(show_spinner=False, max_entries=2000)
-def loop_cached(pt, B, f, T, s, alpha, n_steps=1000, n_K=15):
+def loop_cached(pt, B, f, T, s, alpha, n_steps=600, n_K=31, ds=0.0):
     """pt = (Ms, rho, K, d, tau0). Returns plain data so Streamlit can cache it."""
     part_ = k.Particle(*pt)
-    r = k.simulate_loop(part_, B, f, T, n_steps=n_steps, K_spread=s, n_K=n_K, alpha=alpha)
+    r = k.simulate_loop(part_, B, f, T, n_steps=n_steps, n_angles=16, K_spread=s, n_K=n_K, alpha=alpha,
+                        d_spread=ds)
     return dict(H_mT=r.H_mT, M=r.M, SAR=r.SAR, regime=k.loop_regime(r), h=r.h, xi=r.xi,
                 sigma=r.sigma, warnings=list(r.warnings))
 
@@ -154,12 +163,16 @@ def stale_note(key, now):
 # --------------------------------------------------------------------------
 with st.sidebar:
     st.header("Particle")
-    preset = st.selectbox("Load preset (placeholder values)", ["—"] + list(PRESETS))
+    preset = st.selectbox("Load preset (literature placeholders, plus your fitted magnetite)",
+                          ["—"] + list(PRESETS))
     if preset != "—" and st.button("Apply preset"):
-        Ms, rho, K, Tc = PRESETS[preset]
+        Ms, rho, K, Tc = PRESETS[preset][:4]
         P.update(Ms=Ms, rho=rho, K=K, Tc=Tc)
+        if len(PRESETS[preset]) > 4:
+            P.update(PRESETS[preset][4])
         st.rerun()
-    P.setdefault("s", 0.0)
+    P.setdefault("s", 0.4)
+    P.setdefault("ds", 0.0)
     P.setdefault("alpha", 0.0)
     with st.form("particle_form"):
         st.caption("Change as many values as you like, then press **Apply**. Nothing is calculated "
@@ -172,14 +185,19 @@ with st.sidebar:
         Tc_ = st.number_input("Curie temperature Tc  [K]  (°C + 273)", value=float(P["Tc"]),
                               help="In KELVIN. 850 °C = 1123 K.")
         s_ = st.slider("Spread of K_eff (log-normal width)", 0.0, 1.2, float(P["s"]), 0.05,
-                       help="0 = identical particles. Real powders: ~0.3-1. Estimate it from a VSM loop in tab 1. "
-                            "Above 0 every calculation takes ~15x longer.")
+                       help="0 = identical particles: then the loop jumps from a closed line to a full loop at one "
+                            "field (≈ coercive field). Real powders: ~0.3-1, which makes the change gradual. "
+                            "Estimate it from a VSM loop in tab 1. Above 0 every calculation takes ~20-30x longer.")
+        ds_ = st.slider("Spread of diameter (log-normal width, TEM)", 0.0, 0.8, float(P["ds"]), 0.05,
+                        help="0 = all particles the same size. Typical TEM size distributions: 0.15-0.35 "
+                             "(the 15 Dec magnetite fit needed 0.67). Diameter above is then the median "
+                             "(number) size. Averaged over 201 sizes; fast unless α ≠ 0.")
         a_ = st.number_input("Mean-field interaction α (H_eff = H + αM)", value=float(P["alpha"]),
                              min_value=-0.3, max_value=0.3, step=0.005, format="%.3f",
                              help="0 = no interactions. α < 0: neighbours oppose switching (demagnetising); "
                                   "α > 0: they help it. Used in tab 2 only (it makes each loop ~30x slower).")
         if st.form_submit_button("Apply", type="primary"):
-            P.update(Ms=Ms_, rho=rho_, K=K_, d=d_, tau0=tau0_, Tc=Tc_, s=s_, alpha=a_)
+            P.update(Ms=Ms_, rho=rho_, K=K_, d=d_, tau0=tau0_, Tc=Tc_, s=s_, ds=ds_, alpha=a_)
             st.rerun()
     if Tc_ < 400:
         st.warning("Tc looks like °C. The box is in kelvin (°C + 273).")
@@ -276,7 +294,7 @@ with tab_ac:
         c1, c2, c3 = st.columns(3)
         f_kHz = c1.number_input("Frequency [kHz]", value=300.0, min_value=0.001)
         T_ac = c2.number_input("Temperature [K]", value=300.0, min_value=1.0)
-        fields = c3.text_input("Field amplitudes μ₀Hmax [mT], comma-separated", "10, 30, 60, 90")
+        fields = c3.text_input("Field amplitudes μ₀Hmax [mT], comma-separated", "5, 10, 20, 30, 90")
         run_ac = st.form_submit_button("Run", type="primary")
     meas = st.file_uploader("Optional: measured AC loop (columns μ₀H [mT], M [A·m²/kg])", key="ac")
     try:
@@ -284,17 +302,17 @@ with tab_ac:
     except ValueError:
         Hlist = ()
         st.error("Field amplitudes must be numbers separated by commas, e.g. 10, 30, 90")
-    now = (ptuple(part), f_kHz, T_ac, Hlist, P["s"], P["alpha"])
+    now = (ptuple(part), f_kHz, T_ac, Hlist, P["s"], P["alpha"], P["ds"])
     if run_ac and Hlist:
         st.session_state.ac_inputs = now
     if "ac_inputs" in st.session_state:
         stale_note("ac_inputs", now)
-        pt, f_, T_, Hl, s_run, a_run = st.session_state.ac_inputs
+        pt, f_, T_, Hl, s_run, a_run, ds_run = (tuple(st.session_state.ac_inputs) + (0.0,))[:7]
         fig = go.Figure()
         rows = []
-        with st.spinner("Calculating loops..."):
+        with st.spinner("Calculating loops... (about 5-10 s per field with a spread)"):
             for Hm in Hl:
-                r = loop_cached(pt, Hm, f_ * 1e3, T_, s_run, a_run)
+                r = loop_cached(pt, Hm, f_ * 1e3, T_, s_run, a_run, ds=ds_run)
                 Mm = r["M"] / pt[1]
                 fig.add_trace(go.Scatter(x=np.append(r["H_mT"], r["H_mT"][0]), y=np.append(Mm, Mm[0]),
                                          mode="lines", name=f"model {Hm:g} mT"))
@@ -324,17 +342,17 @@ with tab_sar:
         f3 = c1.number_input("Frequency [kHz] ", value=300.0, min_value=0.001)
         Hmax3 = c2.number_input("Max field [mT]", value=100.0, min_value=1.0)
         run_sar = st.form_submit_button("Run", type="primary")
-    now = (ptuple(part), f3, Hmax3, P["s"])
+    now = (ptuple(part), f3, Hmax3, P["s"], P["ds"])
     if run_sar:
         st.session_state.sar_inputs = now
     if "sar_inputs" in st.session_state:
         stale_note("sar_inputs", now)
-        pt, f_, Hm_, s_run = st.session_state.sar_inputs
-        Hs = np.linspace(1, Hm_, 25)
+        pt, f_, Hm_, s_run, ds_run = (tuple(st.session_state.sar_inputs) + (0.0,))[:5]
+        Hs = np.linspace(1, Hm_, 13)
         bar = st.progress(0.0, text="Calculating...")
         sar = []
         for i, h in enumerate(Hs):
-            sar.append(loop_cached(pt, float(h), f_ * 1e3, 300.0, s_run, 0.0, 400)["SAR"])
+            sar.append(loop_cached(pt, float(h), f_ * 1e3, 300.0, s_run, 0.0, 400, n_K=21, ds=ds_run)["SAR"])
             bar.progress((i + 1) / len(Hs), text=f"Calculating... {i + 1}/{len(Hs)}")
         bar.empty()
         lrt = [k.lrt_SAR(k.Particle(*pt), h, f_ * 1e3, 300) for h in Hs]
@@ -381,16 +399,16 @@ with tab_T:
             beta = None
     if beta is None:
         beta = beta_in
-    now = (ptuple(part), f4, H4, Tmax, gamma, float(beta), float(Tc_use), P["s"], mt is not None)
+    now = (ptuple(part), f4, H4, Tmax, gamma, float(beta), float(Tc_use), P["s"], mt is not None, P["ds"])
     if run_T:
         st.session_state.T_inputs = now
         st.session_state.T_table = table
     if "T_inputs" in st.session_state:
         stale_note("T_inputs", now)
-        pt, f_, H_, Tmax_, g_, b_, Tc_, s_run, _ = st.session_state.T_inputs
+        pt, f_, H_, Tmax_, g_, b_, Tc_, s_run, _, ds_run = (tuple(st.session_state.T_inputs) + (0.0,))[:10]
         table_run = st.session_state.get("T_table")
         p0 = k.Particle(*pt)
-        Ts = np.linspace(300, Tmax_ + 273.15, 20)
+        Ts = np.linspace(300, Tmax_ + 273.15, 13)
         out = []
         bar = st.progress(0.0, text="Calculating...")
         for i, T in enumerate(Ts):
@@ -398,7 +416,7 @@ with tab_T:
             if pT.Ms_mass <= 0.01:
                 out.append((T, 0, 0, 0, 0))
             else:
-                r = loop_cached(ptuple(pT), H_, f_ * 1e3, float(T), s_run, 0.0, 400)
+                r = loop_cached(ptuple(pT), H_, f_ * 1e3, float(T), s_run, 0.0, 400, n_K=21, ds=ds_run)
                 out.append((T, r["SAR"], pT.sigma(T), pT.Ms_mass, pT.K_eff))
             bar.progress((i + 1) / len(Ts), text=f"Calculating... {i + 1}/{len(Ts)}")
         bar.empty()
